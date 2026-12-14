@@ -155,12 +155,60 @@ def _abs(href):
     return "https://www.syltshuttle.de" + href
 
 
-def parse_db_page(page_html):
+FUSSNOTE_RE = re.compile(r"(\d)\)\s*=\s*(.*?)(?=\s*\d\)\s*=|\s*Alle Angaben|$)", re.S)
+
+
+def db_fussnoten(page_html):
+    """Legende unter den Tabellen: {"1": {"noMoto": True, "aus": set()}, "2": {..., "aus": {Tage}}}.
+
+    Bis 14.12.2026 las das Skript nur Fußnote 1. „2) = verkehrt nicht am 24.12. und
+    31.12.2026“ ging still verloren, und die App hätte an den Feiertagen Züge gezeigt,
+    die nicht fahren. Unbekannte Fußnoten brechen deshalb ab."""
+    noten = {}
+    for nr, text in FUSSNOTE_RE.findall(strip_tags(page_html)):
+        if "Motorradbeförderung" in text:
+            note = {"noMoto": True, "aus": set()}
+        elif "verkehrt nicht am" in text:
+            daten = re.findall(r"(\d{1,2})\.(\d{1,2})\.(\d{4})?", text)
+            aus, jahr = set(), None
+            # „24.12. und 31.12.2026“: Das Jahr steht nur beim letzten Datum.
+            for tag, monat, j in reversed(daten):
+                jahr = int(j) if j else jahr
+                if jahr is None:
+                    raise RuntimeError(f"DB: Fußnote {nr} ohne Jahr: {text!r}")
+                aus.add(datetime.date(jahr, int(monat), int(tag)).isoformat())
+            if not aus:
+                raise RuntimeError(f"DB: Fußnote {nr} ohne Datum: {text!r}")
+            note = {"noMoto": False, "aus": aus}
+        else:
+            raise RuntimeError(f"DB: unbekannte Fußnote {nr}: {text!r}")
+        if noten.get(nr, note) != note:
+            raise RuntimeError(f"DB: Fußnote {nr} hat zwei Bedeutungen")
+        noten[nr] = note
+    return noten
+
+
+def db_tageregel(close_cell):
+    """„(nur Mo - Fr)“ → (days, None); „(nur Mo - Do, Sonntag)“ → ("all", {0,1,2,3,6})."""
+    m = re.search(r"\(([^)]*)\)", close_cell)
+    if not m:
+        return "all", None
+    regel = re.sub(r"\s+", "", m.group(1)).replace("–", "-").lower()
+    bekannt = {"nurmo-fr": ("weekday", None), "mo-fr": ("weekday", None),
+               "nursa+so": ("weekend", None), "sa+so": ("weekend", None),
+               "nurmo-do,sonntag": ("all", {0, 1, 2, 3, 6}), "nurmo-do,so": ("all", {0, 1, 2, 3, 6})}
+    if regel not in bekannt:
+        raise RuntimeError(f"DB: unbekannte Tagesregel {close_cell!r}")
+    return bekannt[regel]
+
+
+def parse_db_page(page_html, noten=None):
     """Liest beide Richtungstabellen einer DB-Saisonseite.
 
     Richtung wird aus der Überschrift direkt VOR der Tabelle bestimmt
     ("Niebüll – Westerland" vs. "Westerland – Niebüll"); als Rückfall die
     Tabellen-Reihenfolge (DB listet immer zuerst Niebüll→Westerland)."""
+    noten = db_fussnoten(page_html) if noten is None else noten
     out = {"toIsland": [], "toMainland": []}
     tables = [(m.start(), m.group(1)) for m in
               re.finditer(r'<table[^>]*>(.*?)</table>', page_html, re.S | re.I)]
@@ -182,22 +230,25 @@ def parse_db_page(page_html):
             am = TIME_RE.search(arr_cell)
             if not tm or not am:
                 continue
-            days = "all"
-            if "nur Mo" in close_cell or "Mo - Fr" in close_cell or "Mo–Fr" in close_cell:
-                days = "weekday"
-            elif "Sa + So" in close_cell or "Sa+So" in close_cell or "nur Sa" in close_cell:
-                days = "weekend"
-            # Fußnote 1 = keine Motorradbeförderung; kann kombiniert sein ("1,3)").
-            flags = ["noMoto"] if re.search(r"(?<!\d)1\s*[,)]", close_cell) else []
+            days, wochentage = db_tageregel(close_cell)
+            # Fußnoten können kombiniert sein („05:20 1,3)“).
+            nummern = [n for g in re.findall(r"(?<![\d:])(\d(?:\s*,\s*\d)*)\s*\)", close_cell)
+                       for n in re.findall(r"\d", g)]
+            fehlt = [n for n in nummern if n not in noten]
+            if fehlt:
+                raise RuntimeError(f"DB: Fußnote {fehlt} bei {close_cell!r} nicht erklärt")
+            flags = ["noMoto"] if any(noten[n]["noMoto"] for n in nummern) else []
+            aus = set().union(*(noten[n]["aus"] for n in nummern))
             out[direction].append({
                 "close": norm(tm.group(1)), "arr": norm(am.group(1)),
                 "days": days, "flags": flags, "arrExact": True,
+                "aus": aus, "wochentage": wochentage,
             })
     return out
 
 
 PLAN_KOPF_RE = re.compile(
-    r"(?:Sommer|Winter)fahrplan\s+vom\s+(\d{1,2})\.(\d{1,2})\.(\d{4})\s+bis\s+(\d{1,2})\.(\d{1,2})\.(\d{4})", re.I)
+    r"(?:Sommer|Winter)fahrplan\s+vom\s+(\d{1,2})\.(\d{1,2})\.(\d{4})?\s+bis\s+(\d{1,2})\.(\d{1,2})\.(\d{4})", re.I)
 
 
 def parse_db_plaene(page_html):
@@ -217,12 +268,16 @@ def parse_db_plaene(page_html):
     plaene = []
     for i, m in enumerate(roh_koepfe):
         ende = roh_koepfe[i + 1].start() if i + 1 < len(roh_koepfe) else len(page_html)
-        d1, m1, y1, d2, m2, y2 = (int(x) for x in m.groups())
+        d1, m1, y1, d2, m2, y2 = (int(x) if x else None for x in m.groups())
+        # Sommer 2027: „vom 13.03. bis 31.10.2027“ – Jahr nur am Ende.
+        y1 = y1 or (y2 if (m1, d1) <= (m2, d2) else y2 - 1)
         von = datetime.date(y1, m1, d1).isoformat()
         bis = datetime.date(y2, m2, d2).isoformat()
         if von > bis:
             raise RuntimeError(f"DB: Planzeitraum verkehrt herum: {m.group(0)}")
-        fahrten = parse_db_page(page_html[m.start():ende])
+        abschnitt = page_html[m.start():ende]
+        # Legende meist unter jedem Plan, sonst einmal für alle am Seitenende.
+        fahrten = parse_db_page(abschnitt, db_fussnoten(abschnitt) or db_fussnoten(page_html))
         if not fahrten["toIsland"] and not fahrten["toMainland"]:
             continue
         plaene.append({"von": von, "bis": bis, "fahrten": fahrten})
@@ -257,6 +312,11 @@ def db_saison_zusammenfuehren(season, plaene):
             for e in p["fahrten"][direction]:
                 key = (direction, e["close"], e["arr"], tuple(e["flags"]))
                 gilt = {t for t in plan_tage if e["days"] == "all" or app_tagestyp(t) == e["days"]}
+                if e["wochentage"] is not None:
+                    gilt = {t for t in gilt if datetime.date.fromisoformat(t).weekday() in e["wochentage"]}
+                if e["aus"] - set(plan_tage):
+                    raise RuntimeError(f"DB: Ausfalltage von {e['close']} liegen außerhalb des Plans")
+                gilt -= e["aus"]
                 faehrt.setdefault(key, set()).update(gilt)
     services = []
     for (direction, close, arr, flags), an in sorted(faehrt.items()):
@@ -287,13 +347,15 @@ def db_services(index_html):
     services, zeitraeume = [], {}
     for season, url in (("summer", pages["summer"]), ("winter", pages["winter"])):
         plaene = parse_db_plaene(fetch(url))
-        if len(plaene) == 1:
+        if len(plaene) == 1 and not plaene[0]["von"]:
             p = plaene[0]
             for direction in ("toIsland", "toMainland"):
                 for e in p["fahrten"][direction]:
+                    e = dict(e)
+                    aus, wochentage = e.pop("aus"), e.pop("wochentage")
+                    if aus or wochentage is not None:
+                        raise RuntimeError(f"DB: {e['close']} hat Ausnahmetage, der Plan aber keinen Zeitraum")
                     services.append({"op": "db", "dir": direction, "season": season, **e})
-            if p["von"]:
-                zeitraeume[season] = [{"from": p["von"], "to": p["bis"]}]
         else:
             s, ranges = db_saison_zusammenfuehren(season, plaene)
             services += s
@@ -869,6 +931,23 @@ def rdc_laufende_behalten(old_doc, services, seasons, today):
     return services, seasons
 
 
+def rdc_vor_db_saison_schuetzen(rdc_seasons, seasons):
+    """Die Apps nehmen für RDC die DB-Zeiträume, wo RDC keinen eigenen nennt. Beginnt
+    der DB-Sommer vor dem Ende des RDC-Winters (2027: 13.03. gegen 19.03.), wäre der
+    blaue Zug in dieser Woche leer. Deshalb bekommt RDC für so eine Saison nur die
+    DB-Zeiträume, die sich mit keinem eigenen überschneiden."""
+    out = dict(rdc_seasons)
+    eigene = [r for dto in rdc_seasons.values() for r in dto["ranges"]]
+    for season, dto in seasons.items():
+        if season in rdc_seasons:
+            continue
+        frei = [r for r in dto["ranges"]
+                if not any(r["from"] <= e["to"] and e["from"] <= r["to"] for e in eigene)]
+        if frei and frei != dto["ranges"]:
+            out[season] = {**dto, "ranges": frei}
+    return out
+
+
 def merge_data_dates(old_doc, new_doc, today):
     """Datum je Betreiber nur dort hochsetzen, wo sich wirklich etwas geändert hat."""
     old_dates = (old_doc or {}).get("dataDates") or {}
@@ -1019,6 +1098,7 @@ def main():
         old_sig = services_signature(old_doc)
 
     services, rdc_seasons = rdc_laufende_behalten(old_doc, services, rdc_seasons, today)
+    rdc_seasons = rdc_vor_db_saison_schuetzen(rdc_seasons, seasons)
     operator_seasons = {"rdc": rdc_seasons}
 
     # Erst ohne Daten bauen, dann je Betreiber gegen den alten Stand vergleichen.
